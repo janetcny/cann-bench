@@ -92,6 +92,22 @@ class DataGenerator:
 
         torch_dtype = str_to_torch_dtype(dtype)
 
+        # The fixture can request random soft labels along a class axis.
+        if isinstance(value_range, list) and value_range and value_range[0] == "probability":
+            if (len(value_range) != 2 or type(value_range[1]) is not int
+                    or not is_float_dtype(dtype) or not shape or any(size <= 0 for size in shape)
+                    or not -len(shape) <= value_range[1] < len(shape)):
+                raise ValueError('Expected a floating tensor with ["probability", valid_axis]')
+            axis = value_range[1] % len(shape)
+            weights = torch.rand(shape, dtype=torch.float64, generator=generator)
+            total = weights.sum(dim=axis, keepdim=True)
+            probabilities = torch.where(
+                total > 0,
+                weights / total.clamp_min(torch.finfo(torch.float64).tiny),
+                torch.full_like(weights, 1.0 / shape[axis]),
+            )
+            return probabilities.to(torch_dtype)
+
         # 唯一整数索引（D9.2，scatter reduce=null 等）：value_range 形如
         # ["unique", min, max]，生成 [min, max] 内无重复的随机整数。
         if self._is_unique_range(value_range):

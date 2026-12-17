@@ -72,6 +72,7 @@ from ..base.result import (
     get_accuracy_failure_type,
 )
 from .op_runner import OpRunner, OpRunResult
+from .cpu_reference import CPUReferenceRouter, write_reference_audit
 from .accuracy_eval import AccuracyEvaluator
 from .restored_inputs import clone_reference_inputs
 from .perf_eval import PerfEvaluator
@@ -232,6 +233,13 @@ class Evaluator:
         self.config = config or get_config()
         self.bench_name = bench_name
         self.bench_config = get_bench_config(self.bench_name)
+        reference_routes = getattr(self.config, "cpu_reference_routes", "")
+        self._cpu_reference_router = None
+        if reference_routes and self.bench_name == "cann":
+            self._cpu_reference_router = CPUReferenceRouter(
+                reference_routes,
+                cpu_slots=self.config.cpu_reference_slots,
+            )
         # 增量输出路径：子进程模式下，每个用例完成后写入部分结果，
         # 使 OOM Kill 时已完成的用例结果可被主进程恢复
         self.incremental_output_path = incremental_output_path
@@ -307,6 +315,108 @@ class Evaluator:
         """加载AI生成的算子函数（委托给 OperatorMatcher）"""
         return self.operator_matcher.load_ai_operator(operator_name)
 
+    def _run_reference(self, func, params, case, inputs, role, *, to_device=False, retry=False):
+        router = getattr(self, "_cpu_reference_router", None)
+        audit_path = os.getenv("CANNBENCH_CPU_REFERENCE_AUDIT") if not to_device else None
+        audit = {"route": "stock", "threads": torch.get_num_threads()} if audit_path else None
+        if router is not None and not to_device:
+            func = router.bind(
+                func, case, role,
+                None if retry else self.config.eval_seed,
+                self.data_generator.input_dist,
+                audit=audit,
+            )
+        result = self.op_runner.run(
+            func, params, case.get_case_id_str(), inputs,
+            to_device=to_device, enable_profiler=False,
+        )
+        if audit is not None and result.success:
+            phase = "accuracy_retry" if retry else ("performance" if self.config.enable_profiler else "precision")
+            write_reference_audit(audit_path, case, role, phase, result.outputs, audit)
+        return result
+
+    def _run_paired_lstm(self, case, golden_func, oracle_func, golden_params, golden_inputs, inputs):
+        router = getattr(self, "_cpu_reference_router", None)
+        if (router is None or not router.lstm_pairs or case.rel_path != "level4/lstm"
+                or getattr(self.bench_config, "golden_precision", "fp64_cpu") != "fp64_cpu"):
+            return None
+        native_func = self._bench_reference_func(case.rel_path, golden_func)
+        native_inputs, _ = clone_reference_inputs(inputs, {}, lambda tensor: tensor.cpu())
+        native_params = self.param_builder.build_call_params(native_func, case, native_inputs)
+        bound_golden = self.op_runner._update_params(golden_params, golden_inputs)
+        bound_native = self.op_runner._update_params(native_params, native_inputs)
+        _, bound_golden = clone_reference_inputs([], bound_golden, lambda tensor: tensor.cpu())
+        results = router.run_lstm_pair(
+            case, self.config.tasks_root, (oracle_func, bound_golden), (native_func, bound_native),
+            self.config.eval_seed, self.data_generator.input_dist,
+        )
+        if results is None:
+            return None
+        golden_out, native_out = results
+        return OpRunResult(success=True, outputs=golden_out, device="cpu"), native_out
+
+    def _prepare_case_call(self, case, golden_func, input_tensors):
+        """Apply task input preparation and retain the evaluator's argument binding."""
+        case_attrs = getattr(case, "attrs", None) or {}
+        # 2.5 调用 get_input 预处理（如果存在）
+        get_input_func = self.golden_loader.get_input_function(case.rel_path)
+        if get_input_func is not None:
+            # cases.yaml 已规范为使用 null 占位符表示省略的 optional 参数
+            # input_shapes 与 proto.inputs 长度一致，直接按顺序映射
+            op_info = self.operator_loader.get_operator(case.rel_path)
+
+            params_for_get_input = {}
+            for i, input_info in enumerate(op_info.inputs):
+                if i < len(input_tensors):
+                    params_for_get_input[input_info.name] = input_tensors[i]
+                else:
+                    params_for_get_input[input_info.name] = None
+
+            # 添加 attrs
+            for attr_key, attr_val in case_attrs.items():
+                if attr_key not in params_for_get_input:
+                    params_for_get_input[attr_key] = attr_val
+            if "skip2_exist" not in params_for_get_input:
+                params_for_get_input["skip2_exist"] = case_attrs.get(
+                    "skip2_exist", True
+                )
+
+            input_tensors = get_input_func(**params_for_get_input)
+            if isinstance(input_tensors, tuple):
+                input_tensors = list(input_tensors)
+
+        # 3. 构建调用参数
+        golden_sig = signature(golden_func)
+        if get_input_func is not None:
+            # get_input 已重新排序，input_tensors 现在按 golden 签名顺序排列
+            # 直接按位置构建参数
+            params = {}
+            tensor_idx = 0
+            for param_name, param in golden_sig.parameters.items():
+                annotation = (
+                    str(param.annotation)
+                    if param.annotation != Parameter.empty
+                    else ""
+                )
+                # 检查是否是 tensor 参数
+                if "Tensor" in annotation:
+                    if tensor_idx < len(input_tensors):
+                        val = input_tensors[tensor_idx]
+                        params[param_name] = val
+                        tensor_idx += 1
+                    else:
+                        params[param_name] = None
+                # attrs 参数从 case_attrs 获取
+                elif param_name in case_attrs:
+                    params[param_name] = case_attrs[param_name]
+                elif param.default != Parameter.empty:
+                    params[param_name] = param.default
+        else:
+            params = self.param_builder.build_call_params(
+                golden_func, case, input_tensors
+            )
+        return input_tensors, params, get_input_func
+
     def build_tensor_cache(self, case: CaseSpec):
         """Build trusted fixtures without importing/running a submitted candidate.
 
@@ -334,13 +444,8 @@ class Evaluator:
         golden_params = self.param_builder.build_call_params(
             oracle_func, case, golden_inputs
         )
-        oracle = self.op_runner.run(
-            oracle_func,
-            golden_params,
-            case.get_case_id_str(),
-            golden_inputs,
-            to_device=False,
-            enable_profiler=False,
+        oracle = self._run_reference(
+            oracle_func, golden_params, case, golden_inputs, "golden",
         )
         if not oracle.success:
             raise TensorCacheError(
@@ -355,13 +460,8 @@ class Evaluator:
             native_params = self.param_builder.build_call_params(
                 bench_func, case, native_inputs
             )
-            native = self.op_runner.run(
-                bench_func,
-                native_params,
-                case.get_case_id_str(),
-                native_inputs,
-                to_device=False,
-                enable_profiler=False,
+            native = self._run_reference(
+                bench_func, native_params, case, native_inputs, "same_precision",
             )
             if not native.success:
                 raise TensorCacheError(
@@ -435,6 +535,7 @@ class Evaluator:
         golden_inputs = golden_params = golden_result = golden_outs = None
         native_inputs = native_params = native_result = native_out = None
         ai_result = ai_outs = None
+        paired_native = None
         cached = None
 
         try:
@@ -497,63 +598,9 @@ class Evaluator:
             # （避免无 get_input 的算子在后续引用 case_attrs 时 NameError）
             case_attrs = getattr(case, "attrs", None) or {}
 
-            # 2.5 调用 get_input 预处理（如果存在）
-            get_input_func = self.golden_loader.get_input_function(case.rel_path)
-            if get_input_func is not None:
-                # cases.yaml 已规范为使用 null 占位符表示省略的 optional 参数
-                # input_shapes 与 proto.inputs 长度一致，直接按顺序映射
-                op_info = self.operator_loader.get_operator(case.rel_path)
-
-                params_for_get_input = {}
-                for i, input_info in enumerate(op_info.inputs):
-                    if i < len(input_tensors):
-                        params_for_get_input[input_info.name] = input_tensors[i]
-                    else:
-                        params_for_get_input[input_info.name] = None
-
-                # 添加 attrs
-                for attr_key, attr_val in case_attrs.items():
-                    if attr_key not in params_for_get_input:
-                        params_for_get_input[attr_key] = attr_val
-                if "skip2_exist" not in params_for_get_input:
-                    params_for_get_input["skip2_exist"] = case_attrs.get(
-                        "skip2_exist", True
-                    )
-
-                input_tensors = get_input_func(**params_for_get_input)
-                if isinstance(input_tensors, tuple):
-                    input_tensors = list(input_tensors)
-
-            # 3. 构建调用参数
-            golden_sig = signature(golden_func)
-            if get_input_func is not None:
-                # get_input 已重新排序，input_tensors 现在按 golden 签名顺序排列
-                # 直接按位置构建参数
-                params = {}
-                tensor_idx = 0
-                for param_name, param in golden_sig.parameters.items():
-                    annotation = (
-                        str(param.annotation)
-                        if param.annotation != Parameter.empty
-                        else ""
-                    )
-                    # 检查是否是 tensor 参数
-                    if "Tensor" in annotation:
-                        if tensor_idx < len(input_tensors):
-                            val = input_tensors[tensor_idx]
-                            params[param_name] = val
-                            tensor_idx += 1
-                        else:
-                            params[param_name] = None
-                    # attrs 参数从 case_attrs 获取
-                    elif param_name in case_attrs:
-                        params[param_name] = case_attrs[param_name]
-                    elif param.default != Parameter.empty:
-                        params[param_name] = param.default
-            else:
-                params = self.param_builder.build_call_params(
-                    golden_func, case, input_tensors
-                )
+            input_tensors, params, get_input_func = self._prepare_case_call(
+                case, golden_func, input_tensors
+            )
 
             # 4. 执行Golden函数获取参考结果（精度策略由 golden_precision 控制）
             # oracle (g)：优先 op 的 <op>_oracle 钩子（dtype-agnostic 真值），否则回退 golden。
@@ -579,14 +626,18 @@ class Evaluator:
                     golden_params = self.param_builder.build_call_params(
                         oracle_func, case, golden_inputs
                     )
-                golden_result = self.op_runner.run(
-                    oracle_func,
-                    golden_params,
-                    case_id_str,
-                    golden_inputs,
-                    to_device=self._get_golden_to_device(),
-                    enable_profiler=False,
-                )  # Golden 不启用 profiler
+                paired = None
+                if get_input_func is None:
+                    paired = self._run_paired_lstm(
+                        case, golden_func, oracle_func, golden_params, golden_inputs, input_tensors,
+                    )
+                if paired is not None:
+                    golden_result, paired_native = paired
+                else:
+                    golden_result = self._run_reference(
+                        oracle_func, golden_params, case, golden_inputs, "golden",
+                        to_device=self._get_golden_to_device(),
+                    )  # Golden 不启用 profiler
             if not golden_result.success:
                 return EvalCaseResult(
                     case_id=case_id_str,
@@ -670,6 +721,8 @@ class Evaluator:
             golden_strategy = getattr(self.bench_config, "golden_precision", "fp64_cpu")
             if cached is not None:
                 native_out = cached.native
+            elif paired_native is not None:
+                native_out = paired_native
             elif golden_strategy in ("native_cpu", "native_npu"):
                 native_out = golden_result.outputs
             else:
@@ -688,13 +741,8 @@ class Evaluator:
                     native_params = self.param_builder.build_call_params(
                         bench_func, case, native_inputs
                     )
-                native_result = self.op_runner.run(
-                    bench_func,
-                    native_params,
-                    case_id_str,
-                    native_inputs,
-                    to_device=False,
-                    enable_profiler=False,
+                native_result = self._run_reference(
+                    bench_func, native_params, case, native_inputs, "same_precision",
                 )  # 同精度参考不启用 profiler
                 native_out = native_result.outputs if native_result.success else None
 
@@ -1724,13 +1772,10 @@ class Evaluator:
             golden_params = self.param_builder.build_call_params(
                 oracle_func, case, golden_inputs
             )
-            golden_result2 = self.op_runner.run(
-                oracle_func,
-                golden_params,
-                case_id_str,
-                golden_inputs,
+            golden_result2 = self._run_reference(
+                oracle_func, golden_params, case, golden_inputs, "golden",
                 to_device=self._get_golden_to_device(),
-                enable_profiler=False,
+                retry=True,
             )  # 二次验证 Golden 不启用 profiler
             if not golden_result2.success:
                 return first_result  # golden 自己挂了，第二轮无意义，保持第一轮结果
@@ -1779,13 +1824,9 @@ class Evaluator:
                     native_params2 = self.param_builder.build_call_params(
                         bench_func, case, native_inputs2
                     )
-                native_result2 = self.op_runner.run(
-                    bench_func,
-                    native_params2,
-                    case_id_str,
-                    native_inputs2,
-                    to_device=False,
-                    enable_profiler=False,
+                native_result2 = self._run_reference(
+                    bench_func, native_params2, case, native_inputs2, "same_precision",
+                    retry=True,
                 )
                 native_out2 = native_result2.outputs if native_result2.success else None
 
@@ -2078,4 +2119,9 @@ class Evaluator:
 
     def shutdown(self):
         """关闭评测器"""
-        self.perf_evaluator.shutdown()
+        try:
+            self.perf_evaluator.shutdown()
+        finally:
+            router = getattr(self, "_cpu_reference_router", None)
+            if router is not None:
+                router.shutdown()
