@@ -28,6 +28,29 @@ import torch
 from ..utils.dtype_mapper import str_to_torch_dtype, is_float_dtype, is_int_dtype, is_bool_dtype
 
 
+# Large inputs benefit from avoiding the intermediate FP64 tensor. The native
+# implementation follows the CPU generator and conversion in this PyTorch release.
+_LARGE_BF16_SAMPLE_SIZE = 1 << 26
+
+
+def _sample_large_bf16_uniform(
+    shape: List[int], generator: Optional[torch.Generator]
+) -> Optional[torch.Tensor]:
+    if (
+        generator is None
+        or generator.device.type != "cpu"
+        or torch.__version__.split("+", 1)[0] != "2.9.0"
+        or torch.get_default_device().type != "cpu"
+    ):
+        return None
+    try:
+        from cann_bench_utils import _C
+    except (ImportError, OSError):
+        return None
+    sample = getattr(_C, "sample_bf16_uniform_cpu", None)
+    return sample(shape, generator) if sample is not None else None
+
+
 #: 支持的输入数据分布。键为规范名，值为可接受的 CLI 别名。
 INPUT_DISTRIBUTIONS = {
     "uniform": ("uniform", "u"),
@@ -393,6 +416,20 @@ class DataGenerator:
         # 均匀路径与历史完全一致——包括随机数消费顺序，故既有评测输入逐位不变。
         if self.input_dist == "normal" and max_val > min_val:
             return self._gen_float_normal(shape, dtype, min_val, max_val, generator=generator)
+
+        if (
+            dtype == torch.bfloat16
+            and min_val == -1
+            and max_val == 1
+            and math.prod(shape) >= _LARGE_BF16_SAMPLE_SIZE
+        ):
+            sampled = _sample_large_bf16_uniform(shape, generator)
+            if sampled is not None:
+                return sampled
+            # These FP64 draws stay within [-1, 1], so the dtype clamp would
+            # have no effect. Reuse the draw buffer for the two arithmetic ops.
+            rand_f64 = torch.rand(shape, dtype=torch.float64, generator=generator)
+            return rand_f64.mul_(2).add_(-1).to(dtype)
 
         # 统一使用 torch.rand + 缩放 路径，支持 generator 参数
         # 使用 float64 中间值；端点跨度溢出时改用凸组合计算。
