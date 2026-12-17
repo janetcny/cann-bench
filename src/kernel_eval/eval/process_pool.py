@@ -576,6 +576,17 @@ class ProcessPoolCoordinator:
         env["ASCEND_SLOG_PRINT_TO_STDOUT"] = "0"
         env["ASCEND_GLOBAL_LOG_LEVEL"] = "3"
 
+        if getattr(self.base_config, "cpu_reference_routes", ""):
+            from .cpu_reference import cpu_budget
+
+            slots = max(1, self.total_processes)
+            threads = max(1, cpu_budget() // slots)
+            env["CANNBENCH_CPU_REFERENCE_ROUTES"] = self.base_config.cpu_reference_routes
+            env["CANNBENCH_CPU_REFERENCE_ARM_LIBRARY"] = self.base_config.cpu_reference_arm_library
+            env["CANNBENCH_CPU_REFERENCE_SLOTS"] = str(slots)
+            env["OMP_NUM_THREADS"] = str(threads)
+            env["OPENBLAS_NUM_THREADS"] = str(threads)
+
         for var in _CANN_ENV_VARS:
             if var in os.environ:
                 env[var] = os.environ[var]

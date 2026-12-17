@@ -286,6 +286,8 @@ def sparse_lightning_kl_grad(
     actual_seq_lengths_query=None,
     actual_seq_lengths_key=None,
     sparse_mode=3,
+    *,
+    _segment_pool=None,
 ):
     with torch.enable_grad():
         return _sparse_lightning_kl_grad_impl(
@@ -303,6 +305,7 @@ def sparse_lightning_kl_grad(
             _calc_dtype=torch.float64
             if query.dtype == torch.float64
             else torch.float32,
+            _segment_pool=_segment_pool,
         )
 
 
@@ -343,6 +346,7 @@ def _sparse_lightning_kl_grad_impl(
     actual_seq_lengths_key=None,
     sparse_mode=3,
     _calc_dtype=torch.float32,
+    _segment_pool=None,
 ):
     """Bounded CPU reference; analytic derivative of the explicitly clamped KL.
 
@@ -375,11 +379,11 @@ def _sparse_lightning_kl_grad_impl(
     dki = torch.zeros(key_index.shape, dtype=_calc_dtype)
     dw = torch.zeros(weights.shape, dtype=_calc_dtype)
     loss = torch.zeros(1, dtype=_calc_dtype)
-    q_start = k_start = 0
     # This bound includes target/indexer score and gathered key intermediates.
     max_work_elements = 4 * 1024 * 1024
-    with torch.no_grad():
-        for b, (q_len, k_len) in enumerate(zip(q_lens, k_lens)):
+
+    def run_segment(b, q_len, k_len, q_start, k_start, add_loss):
+        with torch.no_grad():
             if layout == "TND":
                 qs, ks = (
                     slice(q_start, q_start + q_len),
@@ -402,10 +406,8 @@ def _sparse_lightning_kl_grad_impl(
                     topk_index[b, :q_len],
                 )
                 oq, ok, ow = dqi[b, :q_len], dki[b, :k_len], dw[b, :q_len]
-            q_start += q_len
-            k_start += k_len
             if not q_len or not k_len or not idx.shape[-1]:
-                continue
+                return
             k = k.detach().cpu().to(_calc_dtype)
             ki = ki.detach().cpu().to(_calc_dtype)
             for h in range(nk):
@@ -460,7 +462,7 @@ def _sparse_lightning_kl_grad_impl(
                     )
                     pred = torch.softmax(importance, dim=-1) * valid
                     p_safe, pred_safe = p.clamp_min(1e-8), pred.clamp_min(1e-8)
-                    loss += (
+                    add_loss(
                         (p_safe * (p_safe.log() - pred_safe.log()) * valid)
                         .sum()
                         .reshape(1)
@@ -476,6 +478,27 @@ def _sparse_lightning_kl_grad_impl(
                     # index_add_ is required: advanced-index += loses repeated-key
                     # contributions both within one row and across query rows.
                     ok[:, h].index_add_(0, safe_idx[valid], key_contrib[valid])
+
+    segments = []
+    q_start = k_start = 0
+    for b, (q_len, k_len) in enumerate(zip(q_lens, k_lens)):
+        segments.append((b, q_len, k_len, q_start, k_start))
+        q_start += q_len
+        k_start += k_len
+    if _segment_pool is None:
+        for segment in segments:
+            run_segment(*segment, loss.add_)
+    else:
+        def terms(segment):
+            parts = []
+            run_segment(*segment, parts.append)
+            return parts
+
+        # Keep the serial order of every loss addend, even if segments finish
+        # out of order. Accumulating one sum per segment would change rounding.
+        for parts in _segment_pool.map(terms, segments):
+            for part in parts:
+                loss.add_(part)
     return dqi, dki, dw, loss
 
 
@@ -497,6 +520,8 @@ def sparse_lightning_indexer_grad_kl_loss_enhance(
     sparse_mode: int = 3,
     deterministic: bool = True,
     sparse_block_size: int = 1,
+    *,
+    _segment_pool=None,
 ):
     del softmax_max, softmax_sum, query_rope, key_rope, deterministic, sparse_block_size
     dqi, dki, dw, loss = sparse_lightning_kl_grad(
@@ -511,6 +536,7 @@ def sparse_lightning_indexer_grad_kl_loss_enhance(
         actual_seq_lengths_query=actual_seq_lengths_query,
         actual_seq_lengths_key=actual_seq_lengths_key,
         sparse_mode=sparse_mode,
+        _segment_pool=_segment_pool,
     )
     if query.dtype == torch.float64:
         return dqi, dki, dw, loss
