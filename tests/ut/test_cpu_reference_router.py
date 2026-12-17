@@ -70,3 +70,23 @@ def test_probability_fixture_preserves_seeded_soft_label_recipe():
         shape, "bfloat16", ["probability", -2], generator=torch.Generator().manual_seed(281)
     )
     assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+def test_reference_router_rejects_unqualified_lstm_pair(tmp_path):
+    manifest = tmp_path / "routes.json"
+    manifest.write_text(json.dumps({
+        "version": 1, "verified": False, "runtime": {}, "routes": {},
+        "lstm_pairs": {"golden": {"same_precision": "native", "threads": [2, 2]}},
+    }))
+    with pytest.raises(ValueError, match="require a verified manifest"):
+        cpu_reference.CPUReferenceRouter(manifest)
+
+
+def test_reference_router_rejects_oversubscribed_lstm_pair(tmp_path):
+    manifest = tmp_path / "routes.json"
+    manifest.write_text(json.dumps({
+        "version": 1, "verified": True, "runtime": {}, "routes": {},
+        "lstm_pairs": {"golden": {"same_precision": "native", "threads": [2, 3]}},
+    }))
+    with pytest.raises(ValueError, match="Unsupported paired LSTM reference routes"):
+        cpu_reference.CPUReferenceRouter(manifest)

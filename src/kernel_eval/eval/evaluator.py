@@ -72,7 +72,7 @@ from ..base.result import (
     get_accuracy_failure_type,
 )
 from .op_runner import OpRunner, OpRunResult
-from .cpu_reference import CPUReferenceRouter
+from .cpu_reference import CPUReferenceRouter, write_reference_audit
 from .accuracy_eval import AccuracyEvaluator
 from .restored_inputs import clone_reference_inputs
 from .perf_eval import PerfEvaluator
@@ -317,16 +317,43 @@ class Evaluator:
 
     def _run_reference(self, func, params, case, inputs, role, *, to_device=False, retry=False):
         router = getattr(self, "_cpu_reference_router", None)
+        audit_path = os.getenv("CANNBENCH_CPU_REFERENCE_AUDIT") if not to_device else None
+        audit = {"route": "stock", "threads": torch.get_num_threads()} if audit_path else None
         if router is not None and not to_device:
             func = router.bind(
                 func, case, role,
                 None if retry else self.config.eval_seed,
                 self.data_generator.input_dist,
+                audit=audit,
             )
-        return self.op_runner.run(
+        result = self.op_runner.run(
             func, params, case.get_case_id_str(), inputs,
             to_device=to_device, enable_profiler=False,
         )
+        if audit is not None and result.success:
+            phase = "accuracy_retry" if retry else ("performance" if self.config.enable_profiler else "precision")
+            write_reference_audit(audit_path, case, role, phase, result.outputs, audit)
+        return result
+
+    def _run_paired_lstm(self, case, golden_func, oracle_func, golden_params, golden_inputs, inputs):
+        router = getattr(self, "_cpu_reference_router", None)
+        if (router is None or not router.lstm_pairs or case.rel_path != "level4/lstm"
+                or getattr(self.bench_config, "golden_precision", "fp64_cpu") != "fp64_cpu"):
+            return None
+        native_func = self._bench_reference_func(case.rel_path, golden_func)
+        native_inputs, _ = clone_reference_inputs(inputs, {}, lambda tensor: tensor.cpu())
+        native_params = self.param_builder.build_call_params(native_func, case, native_inputs)
+        bound_golden = self.op_runner._update_params(golden_params, golden_inputs)
+        bound_native = self.op_runner._update_params(native_params, native_inputs)
+        _, bound_golden = clone_reference_inputs([], bound_golden, lambda tensor: tensor.cpu())
+        results = router.run_lstm_pair(
+            case, self.config.tasks_root, (oracle_func, bound_golden), (native_func, bound_native),
+            self.config.eval_seed, self.data_generator.input_dist,
+        )
+        if results is None:
+            return None
+        golden_out, native_out = results
+        return OpRunResult(success=True, outputs=golden_out, device="cpu"), native_out
 
     def _prepare_case_call(self, case, golden_func, input_tensors):
         """Apply task input preparation and retain the evaluator's argument binding."""
@@ -508,6 +535,7 @@ class Evaluator:
         golden_inputs = golden_params = golden_result = golden_outs = None
         native_inputs = native_params = native_result = native_out = None
         ai_result = ai_outs = None
+        paired_native = None
         cached = None
 
         try:
@@ -598,10 +626,18 @@ class Evaluator:
                     golden_params = self.param_builder.build_call_params(
                         oracle_func, case, golden_inputs
                     )
-                golden_result = self._run_reference(
-                    oracle_func, golden_params, case, golden_inputs, "golden",
-                    to_device=self._get_golden_to_device(),
-                )  # Golden 不启用 profiler
+                paired = None
+                if get_input_func is None:
+                    paired = self._run_paired_lstm(
+                        case, golden_func, oracle_func, golden_params, golden_inputs, input_tensors,
+                    )
+                if paired is not None:
+                    golden_result, paired_native = paired
+                else:
+                    golden_result = self._run_reference(
+                        oracle_func, golden_params, case, golden_inputs, "golden",
+                        to_device=self._get_golden_to_device(),
+                    )  # Golden 不启用 profiler
             if not golden_result.success:
                 return EvalCaseResult(
                     case_id=case_id_str,
@@ -685,6 +721,8 @@ class Evaluator:
             golden_strategy = getattr(self.bench_config, "golden_precision", "fp64_cpu")
             if cached is not None:
                 native_out = cached.native
+            elif paired_native is not None:
+                native_out = paired_native
             elif golden_strategy in ("native_cpu", "native_npu"):
                 native_out = golden_result.outputs
             else:
@@ -2081,4 +2119,9 @@ class Evaluator:
 
     def shutdown(self):
         """关闭评测器"""
-        self.perf_evaluator.shutdown()
+        try:
+            self.perf_evaluator.shutdown()
+        finally:
+            router = getattr(self, "_cpu_reference_router", None)
+            if router is not None:
+                router.shutdown()

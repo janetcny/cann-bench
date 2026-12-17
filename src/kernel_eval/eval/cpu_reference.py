@@ -1,6 +1,7 @@
 """Dispatch CPU reference calls using routes qualified for an exact fixture."""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 import ctypes
 from functools import lru_cache, wraps
@@ -8,11 +9,12 @@ from hashlib import sha256
 import inspect
 import json
 import logging
+import multiprocessing
 import os
 from pathlib import Path
 import platform
-from threading import RLock
-from time import perf_counter
+from threading import BrokenBarrierError, RLock
+from time import monotonic_ns, perf_counter
 
 import torch
 
@@ -49,6 +51,33 @@ _SPLITS = {
 }
 _STOCK_THREADS = {"stock_two": 2, "stock_three": 3, "stock_four": 4}
 _ROUTES = {*_STOCK_THREADS, *_SPLIT_TASKS}
+_LSTM = "level4/lstm"
+_pair_barrier = None
+
+
+def _init_pair_worker(barrier):
+    global _pair_barrier
+    _pair_barrier = barrier
+    torch.set_num_interop_threads(1)
+
+
+@lru_cache(maxsize=4)
+def _load_pair_reference(tasks_root, task, role):
+    from ..benches.cann_loader import GoldenLoader
+
+    loader = GoldenLoader(bench_root=tasks_root)
+    select = loader.get_oracle_function if role == "golden" else loader.get_bench_function
+    return select(task) or loader.get_golden_function(task)
+
+
+def _run_pair_worker(tasks_root, task, role, params, threads):
+    func = _load_pair_reference(tasks_root, task, role)
+    with math_threads(threads), torch.no_grad():
+        _pair_barrier.wait(timeout=60)
+        start = monotonic_ns()
+        outputs = func(**params)
+        end = monotonic_ns()
+    return outputs, start, end, os.getpid()
 
 
 @lru_cache(maxsize=64)
@@ -127,6 +156,35 @@ def fixture_key(func, case, role, params, seed, input_dist):
     }
     encoded = json.dumps(identity, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return sha256(encoded.encode()).hexdigest()
+
+
+def reference_signature(value):
+    """Hash tensor payloads without dtype conversion, preserving output structure."""
+    if isinstance(value, torch.Tensor):
+        tensor = value.detach().cpu().contiguous().reshape(-1)
+        return {
+            "shape": list(value.shape),
+            "dtype": str(value.dtype),
+            "sha256": sha256(memoryview(tensor.view(torch.uint8).numpy())).hexdigest(),
+        }
+    if isinstance(value, (list, tuple)):
+        return [reference_signature(item) for item in value]
+    if isinstance(value, dict):
+        return {name: reference_signature(item) for name, item in value.items()}
+    return value
+
+
+def write_reference_audit(path, case, role, phase, outputs, route):
+    record = {
+        "case": case.get_case_id_str(), "role": role, "phase": phase,
+        "output": reference_signature(outputs), **route,
+    }
+    payload = (json.dumps(record, sort_keys=True) + "\n").encode()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, payload)
+    finally:
+        os.close(fd)
 
 
 def cpu_budget():
@@ -256,10 +314,20 @@ class CPUReferenceRouter:
             raise ValueError("Unsupported CPU reference route manifest")
         if any(route not in _ROUTES for route in config["routes"].values()):
             raise ValueError("Unsupported CPU reference route")
-        if config["routes"] and config.get("verified") is not True:
+        pairs = config.get("lstm_pairs", {})
+        if not isinstance(pairs, dict) or any(
+            not isinstance(plan, dict)
+            or not isinstance(plan.get("same_precision"), str)
+            or plan.get("threads") not in ([2, 2], [1, 3])
+            for plan in pairs.values()
+        ):
+            raise ValueError("Unsupported paired LSTM reference routes")
+        if (config["routes"] or pairs) and config.get("verified") is not True:
             raise ValueError("CPU reference routes require a verified manifest")
         self.runtime_matches = runtime_identity() == config["runtime"]
         self.routes = config["routes"] if self.runtime_matches else {}
+        self.lstm_pairs = pairs if self.runtime_matches else {}
+        self._pair_pool = None
         if not self.runtime_matches:
             _LOG.warning("CPU reference runtime differs from the qualification; using one math thread")
         self.thread_budget = max(1, cpu_budget() // max(1, cpu_slots))
@@ -276,7 +344,53 @@ class CPUReferenceRouter:
             except (OSError, ValueError, AttributeError, RuntimeError) as exc:
                 _LOG.warning("ARM reference route unavailable: %s", exc)
 
-    def bind(self, func, case, role, seed, input_dist):
+    def run_lstm_pair(self, case, tasks_root, golden, same_precision, seed, input_dist):
+        """Return both LSTM results only when the exact joint route is qualified."""
+        if not self.lstm_pairs or case.rel_path != _LSTM or self.thread_budget < 4 or seed is None:
+            return None
+        calls = (golden, same_precision)
+        roles = ("golden", "same_precision")
+        try:
+            keys = [fixture_key(func, case, role, params, seed, input_dist)
+                    for (func, params), role in zip(calls, roles, strict=True)]
+        except (OSError, TypeError, ValueError):
+            return None
+        plan = self.lstm_pairs.get(keys[0])
+        if plan is None or plan["same_precision"] != keys[1]:
+            return None
+
+        # Each worker owns its math runtime so the two calls can set different
+        # thread counts without changing the evaluator or the other worker.
+        with _MATH_LOCK:
+            if self._pair_pool is None:
+                context = multiprocessing.get_context("spawn")
+                self._pair_pool = ProcessPoolExecutor(
+                    max_workers=2, mp_context=context, initializer=_init_pair_worker,
+                    initargs=(context.Barrier(2),),
+                )
+            try:
+                futures = [
+                    self._pair_pool.submit(
+                        _run_pair_worker, tasks_root, case.rel_path, role, params, threads,
+                    )
+                    for (_, params), role, threads in zip(calls, roles, plan["threads"], strict=True)
+                ]
+                left, right = (future.result() for future in futures)
+            except (BrokenProcessPool, BrokenBarrierError, OSError) as exc:
+                _LOG.warning("Paired LSTM workers unavailable for %s: %s", case.get_case_id_str(), exc)
+                self.shutdown()
+                return None
+        overlap_ns = min(left[2], right[2]) - max(left[1], right[1])
+        _LOG.info("Paired LSTM %s threads=%s pids=%s overlap_ns=%d",
+                  case.get_case_id_str(), plan["threads"], (left[3], right[3]), overlap_ns)
+        return left[0], right[0]
+
+    def shutdown(self):
+        if self._pair_pool is not None:
+            self._pair_pool.shutdown(wait=True, cancel_futures=True)
+            self._pair_pool = None
+
+    def bind(self, func, case, role, seed, input_dist, *, audit=None):
         @wraps(func)
         def reference(**params):
             route = "stock_one"
@@ -320,6 +434,8 @@ class CPUReferenceRouter:
                 "CPU reference %s %s route=%s elapsed_s=%.3f arm_calls=%d arm_fallback_calls=%d",
                 case.get_case_id_str(), role, route, perf_counter() - started, hits, fallbacks,
             )
+            if audit is not None:
+                audit.update(route=route, arm_calls=hits, arm_fallback_calls=fallbacks)
             return output
 
         return reference

@@ -57,3 +57,11 @@ Q1 的 Conv3DBackpropFilter 20 用例完整作业中，方案一 + ARM 将耗时
 在 Linux AArch64 的目标镜像中，用 `g++ -O3 -std=c++17 -fPIC -shared -fno-fast-math src/kernel_eval/eval/arm_bf16.cpp -o arm_bf16.so` 构建实验后端，并通过 `--arm-library` 纳入验证。当前 ARM 实现仅适用于验证过的 TSV110 OpenBLAS 二进制。它在参考调用范围内替换 BF16 微内核，并在调用结束时恢复原调度。
 
 在 runner 上以只读方式提供路线文件，设置 `CANNBENCH_CPU_REFERENCE_ROUTES` 指向该文件。通过 `CANNBENCH_CPU_REFERENCE_ARM_LIBRARY` 指定经过验证的共享库。多评测进程平分 CPU 预算，只有满足路线所需预算时才启用对应路径。
+
+### 怎样验证隐藏 LSTM 的两路参考确实重叠？
+
+用 [成对验证脚本](../../scripts/verify_paired_lstm.py) 读取相同输入策略下的单线程基准。各用例的两组输入指纹须同时命中，才允许启动两个独立的 CPU worker。两个 worker 就绪后一起放行，各自使用经验证的数学线程数。验证检查两个进程的计算时间区间确实重叠，并比较两种参考的原始输出字节。全部通过后才把成对记录写入验证后的清单。
+
+### 怎样在同一块 NPU 上测完整作业？
+
+用 [分阶段计时脚本](../../scripts/measure_staged_eval.py) 调用现有 staged evaluator。先完成原版单线程作业，再用同一物理卡、绑核、镜像、用例及编译源运行经验证的路由。设置 `CANNBENCH_CPU_REFERENCE_AUDIT` 保存两阶段的参考输出摘要和 ARM 命中信息。[对照脚本](../../scripts/compare_staged_eval.py) 检查最终报告、NPU 有效计时、两种参考的字节摘要以及 ARM 实际命中，再计算各阶段差值。容器启动到最终报告计入作业总耗时，归档单独计时。

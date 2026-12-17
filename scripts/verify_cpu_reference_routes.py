@@ -6,35 +6,22 @@ qualification. The baseline and routed runs take separate output files.
 """
 
 import argparse
-from hashlib import sha256
 import json
 import logging
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import torch
-
 from kernel_eval.config import Config
 from kernel_eval.data.tensor_cache import case_seed
-from kernel_eval.eval.cpu_reference import file_digest, fixture_key, math_threads, runtime_identity
+from kernel_eval.eval.cpu_reference import (
+    file_digest, fixture_key, math_threads, reference_signature as signature, runtime_identity,
+)
 from kernel_eval.eval.evaluator import Evaluator
 from kernel_eval.utils.tensor_utils import tensors_to_cpu
 
 
 CONV3D = "level3/conv_3d_backprop_filter"
 ARM_CASES = {3, 5, 6, 9, 13, 15, 18}
-
-
-def signature(value):
-    if isinstance(value, torch.Tensor):
-        tensor = value.detach().cpu().contiguous().reshape(-1)
-        return {"shape": list(value.shape), "dtype": str(value.dtype),
-                "sha256": sha256(memoryview(tensor.view(torch.uint8).numpy())).hexdigest()}
-    if isinstance(value, (tuple, list)):
-        return [signature(item) for item in value]
-    if isinstance(value, dict):
-        return {name: signature(item) for name, item in value.items()}
-    return value
 
 
 def conv3d_route(case, role, arm_library):
