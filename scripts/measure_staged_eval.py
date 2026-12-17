@@ -28,8 +28,10 @@ def measure(args, path):
 
         @wraps(make_config)
         def timed_config(*args, enable_profiler, **kwargs):
-            if enable_profiler:
+            nonlocal profiling_started
+            if enable_profiler and not profiling_started:
                 mark("performance_start")
+                profiling_started = True
             return make_config(*args, enable_profiler=enable_profiler, **kwargs)
 
         @wraps(save_report)
@@ -41,6 +43,7 @@ def measure(args, path):
                 mark("final_report_complete")
             return result
 
+        profiling_started = False
         staged_eval._compile = timed_compile
         staged_eval._make_config = timed_config
         staged_eval._save_report = timed_report
