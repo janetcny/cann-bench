@@ -281,6 +281,7 @@ def _normalize_outputs(output: Any) -> List[torch.Tensor]:
 # 分块归约的块长（元素数）。fp64 下 4Mi 元素 = 32MB，足够摊薄 per-chunk 开销，
 # 又远小于隐藏集巨型 case 的整段长度。
 _MASKED_CHUNK = 1 << 22
+_LARGE_BF16_COMPARE_SIZE = 1 << 26
 
 
 class _MaskedStats:
@@ -326,6 +327,48 @@ class _MaskedStats:
 
     def max(self) -> float:
         return self._max if self._max is not None else 0.0
+
+
+def _large_bf16_overall_pass(
+    output: torch.Tensor, golden_cast: torch.Tensor, threshold: float, dtype: str
+) -> Optional[CompareResult]:
+    """Evaluate the ordinary pass condition with bounded FP64 working memory."""
+    output_flat = output.reshape(-1)
+    golden_flat = golden_cast.reshape(-1)
+    count = output_flat.numel()
+    relative_sum = absolute_sum = relative_max = absolute_max = 0.0
+    mare_threshold = _MARE_THRESHOLD_MULTIPLIER * threshold
+
+    # Match _MaskedStats's dense reduction boundaries and summation order.
+    # Nonfinite operands produce nonfinite relative errors, so defer to the
+    # full check when a block contains any Inf or NaN, or MARE is too high.
+    for start in range(0, count, _MASKED_CHUNK):
+        end = start + _MASKED_CHUNK
+        relative_error = golden_flat[start:end].double()
+        diff = output_flat[start:end].double().sub_(relative_error).abs_()
+        relative_error.abs_().add_(_RELATIVE_ERROR_EPSILON)
+        torch.div(diff, relative_error, out=relative_error)
+        block_max = float(relative_error.max())
+        if not math.isfinite(block_max) or block_max >= mare_threshold:
+            return None
+        relative_max = max(relative_max, block_max)
+        absolute_max = max(absolute_max, float(diff.max()))
+        relative_sum += float(relative_error.sum())
+        absolute_sum += float(diff.sum())
+
+    mere = relative_sum / count
+    if mere < threshold and relative_max < mare_threshold:
+        return CompareResult(
+            passed=True,
+            dtype=dtype,
+            threshold=threshold,
+            total_count=count,
+            mere=mere,
+            mare=relative_max,
+            max_diff=absolute_max,
+            mean_diff=absolute_sum / count,
+        )
+    return None
 
 
 def _normal_error_ratio(
@@ -637,7 +680,20 @@ def _compare_single_tensor(
     # 浮点类型对比
     # Golden 主动截断到 output.dtype，模拟算子输出的精度限制
     target_dtype = output.dtype
-    golden_truncated = golden.to(target_dtype).double()
+    golden_cast = golden.to(target_dtype)
+    if (
+        target_dtype == torch.bfloat16
+        and output.numel() >= _LARGE_BF16_COMPARE_SIZE
+        and golden_cast.device.type == "cpu"
+        and golden_cast.is_contiguous()
+        and not (torch.is_grad_enabled() and (output.requires_grad or golden_cast.requires_grad))
+    ):
+        output = output.cpu()
+        result = _large_bf16_overall_pass(output, golden_cast, threshold, dtype)
+        if result is not None:
+            return result
+    golden_truncated = golden_cast.double()
+    del golden_cast
     # 单次完成 device→host + fp64 转换（等价于旧的 .cpu() 再 .double()，数值不变），
     # 消除一份原生 dtype 的全量 host 临时副本；调用方持有的原张量不受影响。
     output_fp64 = output.to(device="cpu", dtype=torch.float64)

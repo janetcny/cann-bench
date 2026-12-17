@@ -30,6 +30,7 @@ include(cmake/python.cmake)
 include(cmake/torch.cmake)
 include(cmake/torch_npu.cmake)
 include(cmake/func.cmake)
+find_package(Threads REQUIRED)
 
 # NPU architecture
 set(NPU_ARCH "ascend910b" CACHE STRING "NPU architecture")
@@ -127,6 +128,7 @@ target_include_directories(${PLUGIN_TARGET} SYSTEM PRIVATE ${INCLUDE_DIRECTORIES
 set(EXTENSION_CPP ${CMAKE_CURRENT_SOURCE_DIR}/csrc/extension.cpp)
 add_library(_C SHARED
     ${EXTENSION_CPP}
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc/bf16_uniform.cpp
     $<TARGET_OBJECTS:${KERNEL_TARGET}>
     $<TARGET_OBJECTS:${PLUGIN_TARGET}>
 )
@@ -139,7 +141,7 @@ set_target_properties(_C PROPERTIES
 target_compile_options(_C PRIVATE ${COMPILE_OPTIONS})
 target_include_directories(_C SYSTEM PRIVATE ${INCLUDE_DIRECTORIES})
 target_link_directories(_C PRIVATE ${LINK_DIRECTORIES})
-target_link_libraries(_C PRIVATE ${LINK_LIBRARIES})
+target_link_libraries(_C PRIVATE ${LINK_LIBRARIES} Threads::Threads)
 
 # Bisheng may otherwise select a libc linker script referring to /lib64/libc.so.6
 # on hosts where glibc lives in a multiarch directory. Keep this explicit -L

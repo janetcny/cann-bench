@@ -20,6 +20,7 @@ _MaskedStats 替代 `values[mask]` 之后取 count/mean/max 的写法，用分�
 import pytest
 import torch
 
+from kernel_eval.utils import compare
 from kernel_eval.utils.compare import _MASKED_CHUNK, _MaskedStats
 
 
@@ -126,6 +127,26 @@ class TestMaskedStatsSummationOrder:
     def test_default_chunk_is_used_when_not_given(self):
         values = torch.ones(10, dtype=torch.float64)
         assert _MaskedStats(values, torch.ones(10, dtype=torch.bool)).count == 10
+
+    @pytest.mark.parametrize("variant", ["finite", "nan", "inf", "exceeds_mare"])
+    def test_large_bf16_comparison_matches_full_check(self, variant, monkeypatch):
+        generator = torch.Generator().manual_seed(85)
+        oracle = torch.rand((65, 133), dtype=torch.float64, generator=generator) + 0.5
+        candidate = (oracle * 1.01).bfloat16()
+        native = (oracle * 1.02).bfloat16()
+        if variant == "nan":
+            candidate[-1, -1] = oracle[-1, -1] = float("nan")
+        elif variant == "inf":
+            candidate[-1, -1] = oracle[-1, -1] = float("inf")
+        elif variant == "exceeds_mare":
+            candidate[-1, -1] *= 2
+
+        def check():
+            return compare.compare_tensors(candidate, oracle, "bfloat16", native_output=native).to_dict()
+
+        expected = check()
+        monkeypatch.setattr(compare, "_LARGE_BF16_COMPARE_SIZE", 1)
+        assert check() == expected
 
 
 class TestMaskedStatsDoesNotMaterialiseGather:
