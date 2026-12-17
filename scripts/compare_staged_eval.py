@@ -22,6 +22,10 @@ def read_config(path):
 def stage_seconds(run):
     trace = {}
     for row in read_rows(run / "stage-trace.jsonl"):
+        # Older traces also mark the per-case profiler's configuration.
+        # The first marker is the start of the entire performance stage.
+        if row["event"] == "performance_start" and row["event"] in trace:
+            continue
         if row["event"] in trace:
             raise ValueError(f"{run}: duplicate stage marker {row['event']}")
         trace[row["event"]] = row
