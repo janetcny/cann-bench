@@ -2,6 +2,7 @@
 """Compare two completed staged jobs with matching fixtures and reference bytes."""
 
 import argparse
+from collections import defaultdict
 import json
 from pathlib import Path
 
@@ -77,7 +78,7 @@ def reference_audit(run, count):
     return seen
 
 
-def compare(baseline, candidate, count):
+def compare(baseline, candidate, count, expected_arm):
     left = read_config(baseline / "config.txt")
     right = read_config(candidate / "config.txt")
     varying = {"mode", "startup_math_threads"}
@@ -95,6 +96,14 @@ def compare(baseline, candidate, count):
         raise ValueError("Baseline and routed reference outputs differ")
     if any(row["threads"] != 1 or row["route"] != "stock" for row in a.values()):
         raise ValueError("The baseline did not use stock single-thread references")
+    dispatched = defaultdict(set)
+    for (phase, case, role), row in b.items():
+        if row.get("arm_calls", 0):
+            if role != "same_precision":
+                raise ValueError(f"Unexpected ARM dispatch for {case} {role}")
+            dispatched[phase].add(int(case.rsplit("_", 1)[1]))
+    if any(dispatched[phase] != expected_arm for phase in PHASES):
+        raise ValueError("The optimized job did not exercise the expected ARM routes in both stages")
     before, after = stage_seconds(baseline), stage_seconds(candidate)
     return {
         "physical_npu": int(left["physical_npu"]),
@@ -103,6 +112,7 @@ def compare(baseline, candidate, count):
         "cases_per_run": count,
         "valid_npu_measurements_per_run": count,
         "byte_exact_reference_pairs": len(a),
+        "arm_case_ids_by_phase": {phase: sorted(dispatched[phase]) for phase in PHASES},
         "stage_timings_s": {
             name: {
                 "baseline": before[name], "optimized": after[name],
@@ -120,7 +130,8 @@ if __name__ == "__main__":
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--cases", type=int, required=True)
+    parser.add_argument("--arm-cases", type=int, nargs="+", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    summary = compare(args.baseline, args.candidate, args.cases)
+    summary = compare(args.baseline, args.candidate, args.cases, set(args.arm_cases))
     args.output.write_text(json.dumps(summary, indent=2) + "\n")

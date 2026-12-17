@@ -237,7 +237,7 @@ class Evaluator:
         self._cpu_reference_router = None
         if reference_routes and self.bench_name == "cann":
             self._cpu_reference_router = CPUReferenceRouter(
-                reference_routes,
+                reference_routes, self.config.cpu_reference_arm_library,
                 cpu_slots=self.config.cpu_reference_slots,
             )
         # 增量输出路径：子进程模式下，每个用例完成后写入部分结果，

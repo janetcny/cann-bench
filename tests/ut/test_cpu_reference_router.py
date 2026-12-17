@@ -56,7 +56,8 @@ def test_conv3d_channels_keep_output_order():
     }
     with cpu_reference.math_threads(1):
         expected = reference(**inputs)
-        actual = cpu_reference.conv3d_output_channels(reference, inputs)
+        actual, fast, fallback = cpu_reference.conv3d_output_channels(reference, inputs)
+    assert (fast, fallback) == (0, 0)
     assert torch.equal(actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
 
 

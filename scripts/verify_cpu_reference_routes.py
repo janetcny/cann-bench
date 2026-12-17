@@ -14,18 +14,22 @@ from tempfile import TemporaryDirectory
 from kernel_eval.config import Config
 from kernel_eval.data.tensor_cache import case_seed
 from kernel_eval.eval.cpu_reference import (
-    fixture_key, math_threads, reference_signature as signature, runtime_identity,
+    file_digest, fixture_key, math_threads, reference_signature as signature, runtime_identity,
 )
 from kernel_eval.eval.evaluator import Evaluator
 from kernel_eval.utils.tensor_utils import tensors_to_cpu
 
 
 CONV3D = "level3/conv_3d_backprop_filter"
+ARM_CASES = {3, 5, 6, 9, 13, 15, 18}
 
 
-def conv3d_route(case, role):
-    if role == "same_precision" and case.case_num in (5, 15):
-        return "conv3d_output_channels"
+def conv3d_route(case, role, arm_library):
+    if role == "same_precision":
+        if arm_library and case.case_num in ARM_CASES:
+            return "arm_conv3d_output_channels"
+        if case.case_num in (5, 15):
+            return "conv3d_output_channels"
     return "stock_four"
 
 
@@ -75,20 +79,25 @@ def run(args):
     tmp = TemporaryDirectory()
     config = Config(tasks_root=str(args.tasks_root), device_type="cpu", enable_profiler=False)
     config.cpu_reference_routes = ""
+    config.cpu_reference_arm_library = ""
     qualification = {"version": 1, "runtime": runtime_identity(), "routes": {}}
     route_plan = json.loads(args.route_plan.read_text()) if args.route_plan else None
+    if args.arm_library:
+        qualification["arm_library_sha256"] = file_digest(args.arm_library)
     if args.mode == "candidate":
         manifest = Path(tmp.name) / "proposed-routes.json"
         manifest.write_text(json.dumps(qualification))
         config.cpu_reference_routes = str(manifest)
+        config.cpu_reference_arm_library = str(args.arm_library or "")
     evaluator = Evaluator(config)
     route_log = RouteLog()
     logger = logging.getLogger("kernel_eval.eval.cpu_reference")
     logger.addHandler(route_log)
     try:
         router = evaluator._cpu_reference_router
-        if router is not None and (not router.runtime_matches or router.thread_budget != 4):
-            raise RuntimeError("Candidate qualification requires the expected runtime and four CPU slots")
+        if router is not None and (not router.runtime_matches or router.thread_budget != 4
+                                   or (args.arm_library and router.arm is None)):
+            raise RuntimeError("Candidate qualification requires four CPU slots and the requested ARM library")
         cases = evaluator.case_loader._load_operator_cases(args.tasks_root / args.task)
         cases = [case for case in cases if not args.case or case.case_num in args.case]
         if not cases or (args.case and {case.case_num for case in cases} != set(args.case)):
@@ -117,7 +126,7 @@ def run(args):
                     if router is not None and route_plan is not None:
                         route = route_plan[case.get_case_id_str()][role]
                     elif router is not None:
-                        route = conv3d_route(case, role)
+                        route = conv3d_route(case, role, args.arm_library)
                     if router is not None and route != "stock_one":
                         router.routes[key] = route
                     input_signature = signature(bound)
@@ -148,6 +157,7 @@ def main():
     parser.add_argument("--tasks-root", type=Path, default=Path("tasks").resolve())
     parser.add_argument("--task", default=CONV3D)
     parser.add_argument("--case", type=int, action="append")
+    parser.add_argument("--arm-library", type=Path)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--verified-manifest", type=Path)
