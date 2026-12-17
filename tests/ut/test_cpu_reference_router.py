@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from kernel_eval.base.models import CaseSpec
+from kernel_eval.data.data_generator import DataGenerator
 from kernel_eval.eval import cpu_reference
 
 
@@ -58,3 +59,14 @@ def test_conv3d_channels_keep_output_order():
         actual, fast, fallback = cpu_reference.conv3d_output_channels(reference, inputs)
     assert (fast, fallback) == (0, 0)
     assert torch.equal(actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
+
+
+def test_probability_fixture_preserves_seeded_soft_label_recipe():
+    shape = [2, 7, 3]
+    generator = torch.Generator().manual_seed(281)
+    expected = torch.rand(shape, dtype=torch.float64, generator=generator)
+    expected = (expected / expected.sum(dim=1, keepdim=True)).to(torch.bfloat16)
+    actual = DataGenerator().generate_input_tensor(
+        shape, "bfloat16", ["probability", -2], generator=torch.Generator().manual_seed(281)
+    )
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
