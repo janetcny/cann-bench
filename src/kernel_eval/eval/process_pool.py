@@ -582,6 +582,7 @@ class ProcessPoolCoordinator:
             slots = max(1, self.total_processes)
             threads = max(1, cpu_budget() // slots)
             env["CANNBENCH_CPU_REFERENCE_ROUTES"] = self.base_config.cpu_reference_routes
+            env["CANNBENCH_CPU_REFERENCE_ARM_LIBRARY"] = self.base_config.cpu_reference_arm_library
             env["CANNBENCH_CPU_REFERENCE_SLOTS"] = str(slots)
             env["OMP_NUM_THREADS"] = str(threads)
             env["OPENBLAS_NUM_THREADS"] = str(threads)

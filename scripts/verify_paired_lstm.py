@@ -43,7 +43,7 @@ def verify(args):
         raise ValueError("Expected both stock references for every LSTM case")
 
     cfg = Config(tasks_root=str(args.tasks_root), device_type="cpu", enable_profiler=False,
-                 cpu_reference_routes=str(args.manifest))
+                 cpu_reference_routes=str(args.manifest), cpu_reference_arm_library="")
     evaluator = Evaluator(cfg)
     logger = logging.getLogger("kernel_eval.eval.cpu_reference")
     audit = PairLog()

@@ -25,8 +25,10 @@ _LOG = logging.getLogger(__name__)
 _MATH_LOCK = RLock()
 _CONV3D = "level3/conv_3d_backprop_filter"
 _Q1_TSV110_SHA256 = "eeed4eeb5b5c2691b5ee0812a4e909adf8c0d936dc29aa72ea56d91614f3f623"
+ARM_BF16_CORES = ("TSV110", "ARMV8SVE")
 _SPLIT_TASKS = {
     "conv3d_output_channels": _CONV3D,
+    "arm_conv3d_output_channels": _CONV3D,
     "conv2d_spatial_tiles": "level3/conv_2d",
     "conv2d_spatial_aligned": "level3/conv_2d",
     "conv2d_batches": "level3/conv_2d",
@@ -240,7 +242,45 @@ def math_threads(count, *, blas_count=None):
                 put(previous)
 
 
-def conv3d_output_channels(func, params):
+class ArmBf16:
+    """Experimental BF16 backend for a qualified OpenBLAS dispatch table."""
+
+    def __init__(self, path, expected_digest, *, core="TSV110"):
+        if platform.machine() != "aarch64" or file_digest(path) != expected_digest:
+            raise RuntimeError("ARM reference library does not match the qualification")
+        if core not in ARM_BF16_CORES:
+            raise RuntimeError(f"Unsupported OpenBLAS core for ARM reference route: {core}")
+        blas, = [p for p in _math_libraries() if p.name == "libopenblasp-r0-121ca252.3.30.so"]
+        if file_digest(blas) != _Q1_TSV110_SHA256:
+            raise RuntimeError("Unsupported OpenBLAS build for ARM reference route")
+        self.blas = ctypes.CDLL(str(blas), mode=os.RTLD_NOLOAD | os.RTLD_NOW)
+        self.kernel = ctypes.CDLL(str(Path(path).resolve()))
+        self.kernel.original_bf16_kernel.argtypes = [ctypes.c_void_p]
+        self.kernel.original_bf16_kernel.restype = None
+        self.kernel.bf16_calls.argtypes = [ctypes.c_int]
+        self.kernel.bf16_calls.restype = ctypes.c_uint64
+        pointer = ctypes.c_void_p
+        self.layout = (pointer * (0x1560 // ctypes.sizeof(pointer))).in_dll(self.blas, f"gotoblas_{core}")
+        active = pointer.in_dll(self.blas, "gotoblas")
+        self.original = ctypes.cast(getattr(self.blas, f"sbgemm_kernel_{core}"), pointer).value
+        indexes = [index for index, address in enumerate(self.layout) if address == self.original]
+        if active.value != ctypes.addressof(self.layout) or len(indexes) != 1:
+            raise RuntimeError(f"OpenBLAS dispatch did not match the qualified {core} layout")
+        self.index = indexes[0]
+
+    @contextmanager
+    def activate(self):
+        if self.layout[self.index] != self.original:
+            raise RuntimeError("OpenBLAS reference dispatch already in use")
+        self.kernel.original_bf16_kernel(self.original)
+        self.layout[self.index] = ctypes.cast(self.kernel.ordered_bf16, ctypes.c_void_p).value
+        try:
+            yield self.kernel.bf16_calls
+        finally:
+            self.layout[self.index] = self.original
+
+
+def conv3d_output_channels(func, params, arm_calls=None):
     grad = params["grad"]
     filter_size = params["filter_size"]
     channels = grad.shape[1]
@@ -251,20 +291,26 @@ def conv3d_output_channels(func, params):
 
     def tile(bounds):
         first, last = bounds
+        before = tuple(arm_calls(i) for i in (0, 1)) if arm_calls else (0, 0)
         with torch.no_grad():
-            return func(
+            output = func(
                 **{**params, "grad": grad[:, first:last].contiguous(),
                    "filter_size": (last - first, *filter_size[1:])}
             )
+        hits, fallbacks = (tuple(arm_calls(i) - before[i] for i in (0, 1))
+                           if arm_calls else (0, 0))
+        return output, hits, fallbacks
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        return torch.cat(list(pool.map(tile, ranges)), dim=0)
+        parts = list(pool.map(tile, ranges))
+    return (torch.cat([output for output, _, _ in parts], dim=0),
+            sum(hits for _, hits, _ in parts), sum(fallbacks for _, _, fallbacks in parts))
 
 
 class CPUReferenceRouter:
     """One CPU route selector shared by evaluation, retries and trusted cache."""
 
-    def __init__(self, manifest, *, cpu_slots=1):
+    def __init__(self, manifest, arm_library="", *, cpu_slots=1):
         with open(manifest, encoding="utf-8") as stream:
             config = json.load(stream)
         if config.get("version") != 1 or not isinstance(config.get("routes"), dict):
@@ -294,6 +340,14 @@ class CPUReferenceRouter:
              and file_digest(path) == _Q1_TSV110_SHA256),
             None,
         )
+        self.arm = None
+        if arm_library and self.runtime_matches and "arm_library_sha256" in config:
+            try:
+                self.arm = ArmBf16(
+                    arm_library, config["arm_library_sha256"], core=config.get("arm_blas_core", "TSV110"),
+                )
+            except (OSError, ValueError, AttributeError, RuntimeError) as exc:
+                _LOG.warning("ARM reference route unavailable: %s", exc)
 
     def run_lstm_pair(self, case, tasks_root, golden, same_precision, seed, input_dist):
         """Return both LSTM results only when the exact joint route is qualified."""
@@ -351,15 +405,23 @@ class CPUReferenceRouter:
                 except (OSError, TypeError, ValueError):
                     key = None
                 route = self.routes.get(key, "stock_one")
+            if route.startswith("arm_") and self.arm is None:
+                route = "stock_one"
             if route in _SPLIT_TASKS and case.rel_path != _SPLIT_TASKS[route]:
                 route = "stock_one"
             if route.startswith("conv2d_spatial_") and self.tsv110 is None:
                 route = "stock_one"
             started = perf_counter()
+            hits = fallbacks = 0
             threads = 4 if route == "resize_rgb_padded" else _STOCK_THREADS.get(route, 1)
             with math_threads(threads):
-                if route == "conv3d_output_channels":
-                    output = conv3d_output_channels(func, params)
+                if route == "arm_conv3d_output_channels":
+                    with self.arm.activate() as counts:
+                        output, hits, fallbacks = conv3d_output_channels(func, params, counts)
+                    if hits == 0:
+                        raise RuntimeError("Qualified ARM reference route did not dispatch")
+                elif route == "conv3d_output_channels":
+                    output, _, _ = conv3d_output_channels(func, params)
                 elif route == "conv2d_spatial_tiles":
                     output = splits.conv2d_spatial_tiles(params, self.tsv110)
                 elif route == "conv2d_spatial_aligned":
@@ -374,11 +436,11 @@ class CPUReferenceRouter:
                 else:
                     output = func(**params)
             _LOG.info(
-                "CPU reference %s %s route=%s elapsed_s=%.3f",
-                case.get_case_id_str(), role, route, perf_counter() - started,
+                "CPU reference %s %s route=%s elapsed_s=%.3f arm_calls=%d arm_fallback_calls=%d",
+                case.get_case_id_str(), role, route, perf_counter() - started, hits, fallbacks,
             )
             if audit is not None:
-                audit.update(route=route)
+                audit.update(route=route, arm_calls=hits, arm_fallback_calls=fallbacks)
             return output
 
         return reference

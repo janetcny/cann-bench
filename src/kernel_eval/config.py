@@ -159,6 +159,9 @@ class Config:
 
     # Trusted CPU reference qualification. Empty keeps normal reference execution.
     cpu_reference_routes: str = field(default_factory=lambda: os.getenv("CANNBENCH_CPU_REFERENCE_ROUTES", ""))
+    cpu_reference_arm_library: str = field(
+        default_factory=lambda: os.getenv("CANNBENCH_CPU_REFERENCE_ARM_LIBRARY", "")
+    )
     cpu_reference_slots: int = field(default_factory=lambda: int(os.getenv("CANNBENCH_CPU_REFERENCE_SLOTS", "1")))
 
     # 性能指标策略覆盖
