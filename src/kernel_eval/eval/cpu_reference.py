@@ -25,6 +25,7 @@ _LOG = logging.getLogger(__name__)
 _MATH_LOCK = RLock()
 _CONV3D = "level3/conv_3d_backprop_filter"
 _Q1_TSV110_SHA256 = "eeed4eeb5b5c2691b5ee0812a4e909adf8c0d936dc29aa72ea56d91614f3f623"
+ARM_BF16_CORES = ("TSV110", "ARMV8SVE")
 _SPLIT_TASKS = {
     "conv3d_output_channels": _CONV3D,
     "arm_conv3d_output_channels": _CONV3D,
@@ -242,11 +243,13 @@ def math_threads(count, *, blas_count=None):
 
 
 class ArmBf16:
-    """Experimental ABI-bound TSV110 backend for the qualified Q1 environment."""
+    """Experimental BF16 backend for a qualified OpenBLAS dispatch table."""
 
-    def __init__(self, path, expected_digest):
+    def __init__(self, path, expected_digest, *, core="TSV110"):
         if platform.machine() != "aarch64" or file_digest(path) != expected_digest:
             raise RuntimeError("ARM reference library does not match the qualification")
+        if core not in ARM_BF16_CORES:
+            raise RuntimeError(f"Unsupported OpenBLAS core for ARM reference route: {core}")
         blas, = [p for p in _math_libraries() if p.name == "libopenblasp-r0-121ca252.3.30.so"]
         if file_digest(blas) != _Q1_TSV110_SHA256:
             raise RuntimeError("Unsupported OpenBLAS build for ARM reference route")
@@ -257,12 +260,12 @@ class ArmBf16:
         self.kernel.bf16_calls.argtypes = [ctypes.c_int]
         self.kernel.bf16_calls.restype = ctypes.c_uint64
         pointer = ctypes.c_void_p
-        self.layout = (pointer * (0x1560 // ctypes.sizeof(pointer))).in_dll(self.blas, "gotoblas_TSV110")
+        self.layout = (pointer * (0x1560 // ctypes.sizeof(pointer))).in_dll(self.blas, f"gotoblas_{core}")
         active = pointer.in_dll(self.blas, "gotoblas")
-        self.original = ctypes.cast(self.blas.sbgemm_kernel_TSV110, pointer).value
+        self.original = ctypes.cast(getattr(self.blas, f"sbgemm_kernel_{core}"), pointer).value
         indexes = [index for index, address in enumerate(self.layout) if address == self.original]
         if active.value != ctypes.addressof(self.layout) or len(indexes) != 1:
-            raise RuntimeError("TSV110 dispatch did not match the qualified layout")
+            raise RuntimeError(f"OpenBLAS dispatch did not match the qualified {core} layout")
         self.index = indexes[0]
 
     @contextmanager
@@ -340,7 +343,9 @@ class CPUReferenceRouter:
         self.arm = None
         if arm_library and self.runtime_matches and "arm_library_sha256" in config:
             try:
-                self.arm = ArmBf16(arm_library, config["arm_library_sha256"])
+                self.arm = ArmBf16(
+                    arm_library, config["arm_library_sha256"], core=config.get("arm_blas_core", "TSV110"),
+                )
             except (OSError, ValueError, AttributeError, RuntimeError) as exc:
                 _LOG.warning("ARM reference route unavailable: %s", exc)
 

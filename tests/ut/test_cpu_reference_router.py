@@ -61,6 +61,26 @@ def test_conv3d_channels_keep_output_order():
     assert torch.equal(actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
 
 
+@pytest.mark.parametrize("manifest_core, expected", [(None, "TSV110"), ("ARMV8SVE", "ARMV8SVE")])
+def test_router_passes_qualified_arm_core_to_backend(tmp_path, monkeypatch, manifest_core, expected):
+    runtime = {"arch": "test"}
+    monkeypatch.setattr(cpu_reference, "runtime_identity", lambda: runtime)
+    monkeypatch.setattr(cpu_reference, "cpu_budget", lambda: 4)
+    monkeypatch.setattr(cpu_reference, "_math_libraries", lambda: [])
+    manifest = tmp_path / "qualified.json"
+    config = {"version": 1, "verified": True, "runtime": runtime, "routes": {}, "arm_library_sha256": "digest"}
+    if manifest_core is not None:
+        config["arm_blas_core"] = manifest_core
+    manifest.write_text(json.dumps(config))
+
+    def initialize(path, digest, *, core):
+        assert (path, digest, core) == ("backend.so", "digest", expected)
+        return object()
+
+    monkeypatch.setattr(cpu_reference, "ArmBf16", initialize)
+    assert cpu_reference.CPUReferenceRouter(manifest, "backend.so").arm is not None
+
+
 def test_probability_fixture_preserves_seeded_soft_label_recipe():
     shape = [2, 7, 3]
     generator = torch.Generator().manual_seed(281)

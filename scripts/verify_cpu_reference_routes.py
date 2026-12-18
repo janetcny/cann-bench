@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from kernel_eval.config import Config
 from kernel_eval.data.tensor_cache import case_seed
 from kernel_eval.eval.cpu_reference import (
-    file_digest, fixture_key, math_threads, reference_signature as signature, runtime_identity,
+    ARM_BF16_CORES, file_digest, fixture_key, math_threads, reference_signature as signature, runtime_identity,
 )
 from kernel_eval.eval.evaluator import Evaluator
 from kernel_eval.utils.tensor_utils import tensors_to_cpu
@@ -84,6 +84,7 @@ def run(args):
     route_plan = json.loads(args.route_plan.read_text()) if args.route_plan else None
     if args.arm_library:
         qualification["arm_library_sha256"] = file_digest(args.arm_library)
+        qualification["arm_blas_core"] = args.arm_core
     if args.mode == "candidate":
         manifest = Path(tmp.name) / "proposed-routes.json"
         manifest.write_text(json.dumps(qualification))
@@ -158,6 +159,8 @@ def main():
     parser.add_argument("--task", default=CONV3D)
     parser.add_argument("--case", type=int, action="append")
     parser.add_argument("--arm-library", type=Path)
+    parser.add_argument("--arm-core", choices=ARM_BF16_CORES, default="TSV110",
+                        help="Active OpenBLAS core to qualify with --arm-library")
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--verified-manifest", type=Path)

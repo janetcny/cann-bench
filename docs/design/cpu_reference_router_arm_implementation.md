@@ -54,7 +54,7 @@ Q1 的 Conv3DBackpropFilter 20 用例完整作业中，方案一 + ARM 将耗时
 
 在目标 CPU 镜像中分别运行 [CPU 参考验证脚本](../../scripts/verify_cpu_reference_routes.py) 的 `baseline` 和 `candidate` 模式。单线程基准从 `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1` 启动，四线程候选从 `OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4` 启动。CPU 专项验证可设置 `TORCH_DEVICE_BACKEND_AUTOLOAD=0`。两次都使用同一源码、用例和输入策略。候选运行需要独立的 `--manifest`，`compare --verified-manifest` 在两个参考角色的输入与输出全部匹配后写出可使用的路线记录。
 
-在 Linux AArch64 的目标镜像中，用 `g++ -O3 -std=c++17 -fPIC -shared -fno-fast-math src/kernel_eval/eval/arm_bf16.cpp -o arm_bf16.so` 构建实验后端，并通过 `--arm-library` 纳入验证。当前 ARM 实现仅适用于验证过的 TSV110 OpenBLAS 二进制。它在参考调用范围内替换 BF16 微内核，并在调用结束时恢复原调度。
+在 Linux AArch64 的目标镜像中，用 `g++ -O3 -std=c++17 -fPIC -shared -fno-fast-math src/kernel_eval/eval/arm_bf16.cpp -o arm_bf16.so` 构建实验后端，并通过 `--arm-library` 纳入验证。后端检查 OpenBLAS 文件哈希，并要求活动调度表与验证清单中的核心一致。既有清单按 `TSV110` 处理。目标环境若默认选择 `armv8sve`，候选验证加上 `--arm-core ARMV8SVE`，并重新比对两种参考输出、确认 ARM 实际命中及测量完整作业耗时。后端在参考调用范围内替换 BF16 微内核，并在调用结束时恢复原调度。
 
 在 runner 上以只读方式提供路线文件，设置 `CANNBENCH_CPU_REFERENCE_ROUTES` 指向该文件。通过 `CANNBENCH_CPU_REFERENCE_ARM_LIBRARY` 指定经过验证的共享库。多评测进程平分 CPU 预算，只有满足路线所需预算时才启用对应路径。
 
